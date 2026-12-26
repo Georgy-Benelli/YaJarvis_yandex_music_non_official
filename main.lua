@@ -56,12 +56,23 @@ end
 local stream_diag = "Поток ещё не запрашивался."
 local account_status_text = "Нужен вход в Яндекс"
 
--- Статус карточки обновляется при входе и переключении фильтра.
-local function update_plugin_status(account_text, enabled)
+local binding_status_text
+local panel_label
+local STATUS_LINE_SEPARATOR = utf8.char(0x2028)
+
+-- Статус карточки постоянно показывает активные связи персон и аккаунтов.
+local function update_plugin_status(account_text)
   if account_text then account_status_text = account_text end
-  jarvis.status(account_status_text .. " | Фильтр ИИ (Slopless): " ..
-    (enabled and "ВКЛЮЧЁН" or "ВЫКЛЮЧЕН") .. " | Отладка: " ..
-    (ai_debug and "ВКЛЮЧЕНА" or "ВЫКЛЮЧЕНА"))
+  local status = account_status_text
+  if binding_status_text then
+    local bindings = binding_status_text()
+    if bindings ~= "" then
+      local prefix = account_status_text .. STATUS_LINE_SEPARATOR .. "Связанные аккаунты:" .. STATUS_LINE_SEPARATOR
+      local prefix_length = utf8.len(prefix) or #prefix
+      status = prefix .. panel_label(bindings, math.max(0, 200 - prefix_length))
+    end
+  end
+  jarvis.status(panel_label(status, 200))
 end
 
 -- Удалённая проверка: передаём только ID, без токена Яндекса.
@@ -111,7 +122,7 @@ end
 
 local WAVE_SEEN_LIMIT = 50
 
--- Состояние воспроизведения и очереди (один подключённый аккаунт)
+-- Общая очередь плеера; API-запросы выполняются от выбранной для запроса сессии.
 local current_track = nil
 local playback_queue = {}
 local playback_index = 0
@@ -136,6 +147,153 @@ local wave_session_seen = {}
 local skip_ai_in_wave = false
 local ai_blocked_tracks = {}
 local ai_blocked_artists = {}
+local setting
+
+-- Токены хранятся отдельно для каждой сессии; назначение голоса привязано к ID профиля ядра.
+local request_access_token = nil
+local playback_access_token = nil
+local playback_account_uid = nil
+local account_sessions = {}
+local speaker_profiles = {}
+
+local function decode_store_table(key)
+  local ok, value = pcall(jarvis.json.decode, setting(key))
+  return ok and type(value) == "table" and value or {}
+end
+
+local function load_account_sessions()
+  account_sessions = {}
+  for _, account in ipairs(decode_store_table("accounts_json")) do
+    if type(account) == "table" and type(account.token) == "string" and account.token ~= "" and tostring(account.uid or "") ~= "" then
+      account_sessions[#account_sessions + 1] = account
+    end
+  end
+  local legacy_token = setting("access_token")
+  if #account_sessions == 0 and legacy_token ~= "" then
+    account_sessions[1] = { token = legacy_token, uid = "", label = "Аккаунт Яндекса" }
+  end
+  speaker_profiles = {}
+  for _, profile in ipairs(decode_store_table("speaker_profiles_json")) do
+    if type(profile) == "table" and tostring(profile.id or "") ~= "" then speaker_profiles[#speaker_profiles + 1] = profile end
+  end
+end
+
+local function save_account_sessions()
+  local ok, encoded = pcall(jarvis.json.encode, account_sessions)
+  if not ok or type(encoded) ~= "string" then return false end
+  local stored, result = pcall(jarvis.store.set, "accounts_json", encoded)
+  return stored and result ~= false
+end
+
+local function save_speaker_profiles()
+  local ok, encoded = pcall(jarvis.json.encode, speaker_profiles)
+  if not ok or type(encoded) ~= "string" then return false end
+  local stored, result = pcall(jarvis.store.set, "speaker_profiles_json", encoded)
+  return stored and result ~= false
+end
+
+local function find_account(uid)
+  for _, account in ipairs(account_sessions) do
+    if tostring(account.uid or "") == tostring(uid or "") then return account end
+  end
+  return nil
+end
+
+local function select_account_uid(uid)
+  local account = find_account(uid)
+  if not account or type(account.token) ~= "string" or account.token:match("%S") == nil then
+    return nil, "Аккаунт Яндекса этого профиля больше не подключён."
+  end
+  request_access_token = account.token
+  return account
+end
+
+local function library_item_parts(value)
+  local id = tostring(value or "")
+  local uid = id:match("^ymsnr93%-profile:(%d+)$")
+  if uid then return "profile", uid end
+  uid = id:match("^ymsnr93%-liked:(%d+)$")
+  if uid then return "liked", uid end
+  uid = id:match("^ymsnr93%-wave:(%d+)$")
+  if uid then return "wave", uid end
+  local kind
+  uid, kind = id:match("^ymsnr93%-playlist:(%d+):(%d+)$")
+  if uid and kind then return "playlist", uid, kind end
+  return nil, nil, nil
+end
+
+local function account_for_speaker(speaker_id)
+  if not speaker_id then return nil end
+  for _, account in ipairs(account_sessions) do
+    if tostring(account.speaker_id or "") == tostring(speaker_id) then return account end
+  end
+  return nil
+end
+
+panel_label = function(value, limit)
+  local text = tostring(value or "")
+  local length = utf8.len(text)
+  if length and length > limit then
+    if limit <= 0 then return "" end
+    local boundary = utf8.offset(text, limit)
+    if boundary then return string.sub(text, 1, boundary - 1) .. "…" end
+  end
+  return text
+end
+
+binding_status_text = function()
+  local rows = {}
+  for _, account in ipairs(account_sessions) do
+    if account.speaker_id then
+      rows[#rows + 1] = "Персона " .. tostring(account.speaker_name or "Пользователь") .. " → Яндекс аккаунт " .. tostring(account.label or account.uid)
+    end
+  end
+  return table.concat(rows, " · ")
+end
+
+local function remember_speaker(speaker)
+  if type(speaker) ~= "table" or speaker.confident ~= true or speaker.id == nil then return true end
+  local speaker_id = tostring(speaker.id)
+  local name = tostring(speaker.name or "Пользователь")
+  for _, profile in ipairs(speaker_profiles) do
+    if tostring(profile.id or "") == speaker_id then
+      if profile.name ~= name then
+        local previous_name = profile.name
+        profile.name = name
+        if not save_speaker_profiles() then profile.name = previous_name end
+      end
+      return true
+    end
+  end
+  speaker_profiles[#speaker_profiles + 1] = { id = speaker_id, name = name }
+  if not save_speaker_profiles() then
+    table.remove(speaker_profiles)
+    return false, "Не удалось сохранить голосовой профиль: хранилище плагина заполнено или недоступно."
+  end
+  return true
+end
+
+local function select_account(speaker, use_playback_account)
+  local speaker_id = type(speaker) == "table" and speaker.confident == true and speaker.id or nil
+  if speaker_id then
+    local remembered, remember_error = remember_speaker(speaker)
+    if not remembered then return nil, remember_error end
+    local account = account_for_speaker(speaker_id)
+    if account then request_access_token = account.token; return account end
+    if #account_sessions > 1 then
+      request_access_token = ""
+      return nil, "Для профиля «" .. tostring(speaker.name or "пользователь") .. "» не привязан аккаунт Яндекса. Откройте настройки плагина и привяжите его."
+    end
+  end
+  if use_playback_account and playback_account_uid then
+    local account = find_account(playback_account_uid)
+    if account then request_access_token = account.token; return account end
+  end
+  local account = account_sessions[1]
+  if account then request_access_token = account.token; return account end
+  request_access_token = nil
+  return nil, "Сначала подключите аккаунт Яндекса в настройках плагина."
+end
 
 -- Возвращает пустой массив, совместимый с JSON-кодированием YaJarvis
 local function empty_array()
@@ -165,7 +323,7 @@ local function strip_wake_prefix(q)
 end
 
 -- Читает строковую настройку из хранилища плагина
-local function setting(key)
+setting = function(key)
   local value = jarvis.store.get(key)
   if type(value) == "string" then
     return value
@@ -202,7 +360,7 @@ end
 -- ВАЖНО: имитируем веб-клиент (Chrome + music.yandex.ru), чтобы не получать рекламу
 -- вместо аудиопотока на бесплатных аккаунтах. Мобильный X-Yandex-Music-Client убран.
 local function request_json(path, base, method, body, content_type)
-  local token = setting("access_token")
+  local token = request_access_token or playback_access_token or setting("access_token")
   if token == "" then
     return nil, "Сначала подключите аккаунт Яндекса в настройках плагина."
   end
@@ -251,7 +409,7 @@ end
 -- Загружает историю стартов волны (с обрезкой до WAVE_SEEN_LIMIT) и локальный чёрный список ИИ
 local function load_wave_filters()
   skip_ai_in_wave = bool_setting("skip_ai_in_wave", false)
-  ai_debug = bool_setting("ai_debug", false)
+  ai_debug = false
   if not skip_ai_in_wave then clear_slopless_cache() end
 
   local ok_seen, seen = pcall(jarvis.json.decode, setting("wave_seen_json"))
@@ -428,7 +586,7 @@ local function set_skip_ai_in_wave(enabled)
   skip_ai_in_wave = enabled == true
   if not skip_ai_in_wave then clear_slopless_cache() end
   pcall(jarvis.store.set, "skip_ai_in_wave", skip_ai_in_wave)
-  update_plugin_status(nil, skip_ai_in_wave)
+  update_plugin_status(nil)
   local synced = sync_account_less_ai(skip_ai_in_wave)
   if skip_ai_in_wave then
     return synced
@@ -441,8 +599,11 @@ local function set_skip_ai_in_wave(enabled)
 end
 
 -- Получает UID текущего подключённого аккаунта Яндекса
-local function account_uid()
+local function account_uid(token)
+  local previous_token = request_access_token
+  if token then request_access_token = token end
   local data, err = get_json("/account/status", ACCOUNT_BASE)
+  request_access_token = previous_token
   if err then return nil, err end
 
   local result = type(data.result) == "table" and data.result or data
@@ -455,8 +616,11 @@ local function account_uid()
 end
 
 -- Возвращает отображаемое имя аккаунта или запасной вариант с UID
-local function account_label(uid)
+local function account_label(uid, token)
+  local previous_token = request_access_token
+  if token then request_access_token = token end
   local data = get_json("/account/status", ACCOUNT_BASE)
+  request_access_token = previous_token
   if not data then return "Яндекс ID " .. tostring(uid) end
   local result = type(data.result) == "table" and data.result or data
   local account = type(result.account) == "table" and result.account or {}
@@ -836,16 +1000,52 @@ local function playlist_items(owner, kind)
   return track_items_from_data(entries), nil, tostring(result.title or "")
 end
 
--- Формирует библиотеку плейлистов (включая «Мою волну» как бесконечный поток)
+-- Возвращает профили как верхний уровень библиотеки; их личные разделы загружаются отдельно.
 local function playlist_library()
+  local items = {}
+  for _, account in ipairs(account_sessions) do
+    local uid = tostring(account.uid or "")
+    if uid:match("^%d+$") then
+      local name = trim(account.speaker_name or "")
+      if name == "" then name = trim(account.label or "Пользователь") end
+      items[#items + 1] = {
+        kind = "playlist",
+        ID = "ymsnr93-profile:" .. uid,
+        Title = name,
+        Author = tostring(account.label or "Аккаунт Яндекса"),
+        Count = "Профиль",
+        Art = "",
+        Thumb = "",
+        Url = "https://music.yandex.ru/home"
+      }
+    end
+  end
+  return items, nil
+end
+
+-- Формирует личные разделы аккаунта, которые показывает выбранный профиль.
+local function account_playlist_library(account)
+  if type(account) ~= "table" then return nil, "Аккаунт Яндекса не найден." end
+  request_access_token = account.token
   local playlists, err, uid = playlist_list()
   if err then return nil, err end
+  local user_name = trim(account.speaker_name or account.label or "Пользователь")
   local items = {
     {
       kind = "playlist",
-      ID = WAVE_STATION,
+      ID = "ymsnr93-liked:" .. tostring(uid),
+      Title = "Мне нравится",
+      Author = user_name,
+      Count = "Избранное",
+      Art = "",
+      Thumb = "",
+      Url = "https://music.yandex.ru/collection/likes"
+    },
+    {
+      kind = "playlist",
+      ID = "ymsnr93-wave:" .. tostring(uid),
       Title = "Моя волна",
-      Author = "Яндекс Музыка",
+      Author = user_name,
       Count = "∞",
       Art = "",
       Thumb = "",
@@ -859,15 +1059,14 @@ local function playlist_library()
       local owner = tostring(playlist.uid or uid or "")
       local kind = tostring(playlist.kind or "")
       local id = owner .. ":" .. kind
-      if owner ~= "" and kind ~= "" and not seen[id] then
+      if owner ~= "" and kind:match("^%d+$") and not seen[id] then
         seen[id] = true
-        local owner_data = type(playlist.owner) == "table" and playlist.owner or {}
         local cover = track_cover_uri(playlist)
         items[#items + 1] = {
           kind = "playlist",
-          ID = id,
+          ID = "ymsnr93-playlist:" .. owner .. ":" .. kind,
           Title = tostring(playlist.title or playlist.name or ("Плейлист " .. i)),
-          Author = tostring(owner_data.name or owner_data.login or ""),
+          Author = user_name,
           Count = tostring(playlist.trackCount or 0),
           Art = cover,
           Thumb = cover,
@@ -1233,6 +1432,10 @@ local function play_track(track, start_sec, opts)
   end
 
   active_generation = result.generation
+  playback_access_token = request_access_token or setting("access_token")
+  for _, account in ipairs(account_sessions) do
+    if account.token == playback_access_token then playback_account_uid = account.uid; break end
+  end
   pcm_released = true
   local item = build_track_item(track)
   local artists = extract_artists(track)
@@ -1546,6 +1749,8 @@ local function reset_playback()
   wave_batch_id = nil
   wave_last_track_id = nil
   wave_session_seen = {}
+  playback_access_token = nil
+  playback_account_uid = nil
 end
 
 -- Фоновый таймер: отслеживает окончание текущего трека по ended + generation и включает следующий
@@ -1558,7 +1763,10 @@ local function ensure_watch_timer()
     local gen_match = (active_generation == nil) or (audio.generation == active_generation)
     if gen_match and audio.ended == true then
       advancing_queue = true
+      local previous_token = request_access_token
+      request_access_token = playback_access_token
       local ok_next, message, err = pcall(advance_wave_or_queue, false)
+      request_access_token = previous_token
       if not ok_next or not message then
         is_paused = true
         stream_diag = stream_diag .. " | автопереход остановлен"
@@ -1638,25 +1846,68 @@ end
 return {
   -- Инициализация плагина
   init = function()
+    load_account_sessions()
     load_wave_filters()
     pcall(load_fck_censor_data, false)
     math.randomseed((jarvis.now and jarvis.now()) or 1)
     ensure_watch_timer()
-    if setting("access_token") ~= "" then
-      local uid, err = account_uid()
+    if #account_sessions > 0 then
+      local account = account_sessions[1]
+      local uid, err = account_uid(account.token)
       if uid then
-        update_plugin_status("Аккаунт: " .. account_label(uid) .. " (ID " .. tostring(uid) .. ")", skip_ai_in_wave)
+        account.uid = uid
+        account.label = account_label(uid, account.token)
+        save_account_sessions()
+        jarvis.store.set("access_token", account.token)
+        update_plugin_status("Аккаунтов: " .. tostring(#account_sessions) .. "; по умолчанию: " .. account.label)
       else
-        update_plugin_status(err or "Требуется повторный вход", skip_ai_in_wave)
+        update_plugin_status(err or "Требуется повторный вход")
       end
     else
-      update_plugin_status("Нужен вход в Яндекс", skip_ai_in_wave)
+      update_plugin_status("Нужен вход в Яндекс")
+    end
+    local configured = type(jarvis.settings) == "table" and jarvis.settings.skip_ai_in_wave
+    if type(configured) == "boolean" then
+      skip_ai_in_wave = configured
+      pcall(jarvis.store.set, "skip_ai_in_wave", configured)
+      if not configured then clear_slopless_cache() end
+    end
+  end,
+
+  -- Синхронизирует переключатель фильтра из настроек карточки плагина.
+  configure = function(settings)
+    if type(settings) ~= "table" or type(settings.skip_ai_in_wave) ~= "boolean" then return end
+    if settings.skip_ai_in_wave ~= skip_ai_in_wave then
+      if #account_sessions > 0 then select_account(nil, false) end
+      set_skip_ai_in_wave(settings.skip_ai_in_wave)
     end
   end,
 
   -- Быстрые голосовые и текстовые команды
-  command = function(text)
+  command = function(text, ctx)
     local q = strip_wake_prefix(norm_cmd(text))
+    local speaker = type(ctx) == "table" and ctx.speaker or nil
+    remember_speaker(speaker)
+    local exact_commands = {
+      "мои плейлисты", "список моих плейлистов", "плейлисты яндекс музыки",
+      "обнови базу цензуры", "обнови fckcensor", "включи мою волну", "моя волна", "включи волну",
+      "это ии", "ии трек", "пометь как ии",
+      "это ии артист", "заблокируй ии артиста", "включи в разнобой", "перемешай музыку", "включи шафл",
+      "выключи разнобой", "выключи перемешивание", "выключи шафл", "лайк", "нравится", "поставь лайк",
+      "убери лайк", "сними лайк", "дизлайк", "не нравится", "поставь дизлайк", "сначала", "включи сначала",
+      "начни сначала", "предыдущий трек", "предыдущая песня", "назад", "следующий трек", "дальше",
+      "останови музыку", "останови яндекс музыку"
+    }
+    local handles_command = false
+    for _, phrase in ipairs(exact_commands) do if q == phrase then handles_command = true; break end end
+    if not handles_command then
+      handles_command = q:match("^включи трек%s+.+$") ~= nil or q:match("^включи%s+%d+%s+трек%s+из%s+%d+%s+плейлиста$") ~= nil
+    end
+    if not handles_command then return nil end
+    local playback_control = q == "следующий трек" or q == "дальше" or q == "предыдущий трек" or q == "предыдущая песня" or q == "назад" or q == "останови музыку" or q == "останови яндекс музыку" or q == "лайк" or q == "нравится" or q == "поставь лайк" or q == "убери лайк" or q == "сними лайк" or q == "дизлайк" or q == "не нравится" or q == "поставь дизлайк" or q == "сначала" or q == "включи сначала" or q == "начни сначала"
+    local account, account_error = select_account(speaker, playback_control)
+    local local_only = q == "обнови базу цензуры" or q == "обнови fckcensor" or q == "включи в разнобой" or q == "перемешай музыку" or q == "включи шафл" or q == "выключи разнобой" or q == "выключи перемешивание" or q == "выключи шафл" or q == "останови музыку" or q == "останови яндекс музыку"
+    if not account and not local_only then return account_error end
     if q == "мои плейлисты" or q == "список моих плейлистов" or q == "плейлисты яндекс музыки" then
       return playlist_text()
     end
@@ -1684,12 +1935,6 @@ return {
       return msg or err
     end
 
-    if q == "меньше ии" or q == "пропускай ии в волне" or q == "не включай ии в волне" or q == "включи анти ии" then
-      return set_skip_ai_in_wave(true)
-    end
-    if q == "не пропускай ии" or q == "разреши ии в волне" or q == "выключи анти ии" then
-      return set_skip_ai_in_wave(false)
-    end
     if q == "это ии" or q == "ии трек" or q == "пометь как ии" then
       return mark_current_as_ai(false)
     end
@@ -1756,19 +2001,7 @@ return {
   -- Действия из карточки плагина в веб-панели YaJarvis
   panel_action = function(req)
     if type(req) ~= "table" then return { message = "Некорректный запрос." } end
-    if req.action == "toggle-skip-ai" then
-      return { message = set_skip_ai_in_wave(not skip_ai_in_wave) }
-    end
-    if req.action == "toggle-ai-debug" then
-      ai_debug = not ai_debug
-      pcall(jarvis.store.set, "ai_debug", ai_debug)
-      if not ai_debug then ai_debug_log = {} end
-      update_plugin_status(nil, skip_ai_in_wave)
-      return { message = ai_debug and "Отладка ИИ включена." or "Отладка ИИ выключена; журнал очищен." }
-    end
-    if req.action == "show-ai-debug" then
-      return { message = #ai_debug_log > 0 and table.concat(ai_debug_log, "\n") or "Журнал ИИ пуст." }
-    end
+    if req.action ~= "connect" and req.action ~= "manage-accounts" and req.action ~= "manage-voices" and req.action ~= "bind-account" and req.action ~= "remove-binding" and #account_sessions > 0 then select_account(nil, false) end
     if req.action == "show-mp3-debug" or req.action == "show-stream-debug" or req.action == "show-playlists" then
       if not dev then
         return { message = "Действие недоступно." }
@@ -1786,11 +2019,160 @@ return {
         " | ended: " .. tostring(a.ended) .. " | generation: " .. tostring(a.generation) ..
         " | ошибка: " .. (a.error and a.error ~= "" and "есть" or "нет") }
     end
+    if req.action == "manage-accounts" then
+      if #account_sessions == 0 then return { message = "Аккаунты Яндекса\n\nПока нет подключённых аккаунтов." } end
+      local rows = { "Аккаунты Яндекса", "" }
+      for i, account in ipairs(account_sessions) do
+        rows[#rows + 1] = "Аккаунт " .. tostring(i) .. ": " .. tostring(account.label or "Без имени")
+        rows[#rows + 1] = "ID аккаунта: " .. tostring(account.uid or "неизвестен")
+        rows[#rows + 1] = "Привязанный голос: " .. (account.speaker_name and (account.speaker_name .. " (ID " .. tostring(account.speaker_id) .. ")") or "не привязан")
+        rows[#rows + 1] = ""
+      end
+      return { message = table.concat(rows, "\n") }
+    end
+    if req.action == "manage-voices" then
+      if #speaker_profiles == 0 then return { message = "Распознанные голоса\n\nСписок пока пуст. Пользователь появится здесь после того, как колонка уверенно распознает его голос." } end
+      local rows = { "Распознанные голоса", "" }
+      for i, profile in ipairs(speaker_profiles) do
+        local account = account_for_speaker(profile.id)
+        rows[#rows + 1] = "Голос " .. tostring(i) .. ": " .. tostring(profile.name or "Пользователь")
+        rows[#rows + 1] = "ID голоса: " .. tostring(profile.id)
+        rows[#rows + 1] = "Аккаунт Яндекса: " .. (account and (tostring(account.label or "Без имени") .. " (ID " .. tostring(account.uid) .. ")") or "не привязан")
+        rows[#rows + 1] = ""
+      end
+      return { message = table.concat(rows, "\n") }
+    end
+    if req.action == "bind-account" then
+      local bind_uid = tostring(req.step or ""):match("^bind%-([0-9]+)$")
+      if bind_uid then
+        local account = find_account(bind_uid)
+        if not account then return { message = "Выбранный аккаунт больше не подключён." } end
+        local speaker_id = trim(req.value)
+        local profile_name
+        for _, profile in ipairs(speaker_profiles) do
+        if tostring(profile.id or "") == speaker_id then profile_name = panel_label(profile.name or "Пользователь", 100); break end
+        end
+        if not profile_name then return { message = "Выбранный голосовой профиль больше не найден. Откройте действие ещё раз." } end
+        local previous_bindings = {}
+        for _, item in ipairs(account_sessions) do
+          previous_bindings[item] = { item.speaker_id, item.speaker_name }
+          if tostring(item.speaker_id or "") == speaker_id then item.speaker_id, item.speaker_name = nil, nil end
+        end
+        account.speaker_id, account.speaker_name = speaker_id, profile_name
+        if not save_account_sessions() then
+          for item, values in pairs(previous_bindings) do item.speaker_id, item.speaker_name = values[1], values[2] end
+          return { message = "Не удалось сохранить привязку: хранилище плагина заполнено или недоступно." }
+        end
+        update_plugin_status(nil)
+        return { message = "Привязка сохранена." }
+      end
+      if req.step == "bind-account-person" then
+        local uid = trim(req.value)
+        local account = find_account(uid)
+        if not account then return { message = "Выбранный аккаунт больше не подключён. Откройте действие ещё раз." } end
+        if #speaker_profiles == 0 then return { message = "Нет распознанных голосов для привязки. Сначала дождитесь, пока колонка уверенно распознает пользователя." } end
+        if #speaker_profiles > 100 then
+          return {
+            message = "Профилей больше 100, поэтому для этого списка доступен ввод ID. ID можно посмотреть в действии «Распознанные голоса».",
+            prompt = { step = "bind-" .. uid, type = "text", label = "ID персоны колонки" }
+          }
+        end
+        local options = {}
+        for _, profile in ipairs(speaker_profiles) do
+          local current = account_for_speaker(profile.id)
+          local suffix = current and (" — сейчас: " .. tostring(current.label or current.uid)) or ""
+          options[#options + 1] = { value = tostring(profile.id), label = panel_label(tostring(profile.name or "Пользователь") .. suffix, 120) }
+        end
+        return {
+          message = "Аккаунт Яндекса: «" .. tostring(account.label or account.uid) .. "». Выберите персону для привязки.",
+          prompt = { step = "bind-" .. uid, type = "select", label = "Персона колонки", options = options }
+        }
+      end
+      if #account_sessions == 0 then return { message = "Сначала подключите аккаунт Яндекса." } end
+      if #speaker_profiles == 0 then return { message = "Сначала дождитесь, пока колонка уверенно распознает хотя бы одного пользователя." } end
+      if #account_sessions > 100 then
+        return {
+          message = "Подключено больше 100 аккаунтов, поэтому для выбора используйте ID из действия «Аккаунты Яндекса».",
+          prompt = { step = "bind-account-person", type = "text", label = "ID аккаунта Яндекса" }
+        }
+      end
+      local options = {}
+      for _, account in ipairs(account_sessions) do
+        local current = account.speaker_name and (" — персона: " .. tostring(account.speaker_name)) or " — без персоны"
+        options[#options + 1] = { value = tostring(account.uid), label = panel_label(tostring(account.label or "Без имени") .. current, 120) }
+      end
+      return {
+        message = "Выберите аккаунт Яндекса, затем персону колонки.",
+        prompt = { step = "bind-account-person", type = "select", label = "Аккаунт Яндекса", options = options }
+      }
+    end
+    if req.action == "remove-binding" then
+      local remove_uid = tostring(req.step or ""):match("^remove%-([0-9]+)$")
+      if remove_uid then
+        local account = find_account(remove_uid)
+        if not account or not account.speaker_id then return { message = "Эта связь уже отсутствует. Обновите список привязок." } end
+        if trim(req.value) ~= "yes" then return { message = "Связь оставлена без изменений." } end
+        local old_id = account.speaker_id
+        account.speaker_id, account.speaker_name = nil, nil
+        if not save_account_sessions() then
+          account.speaker_id, account.speaker_name = old_id, old_name
+          return { message = "Не удалось сохранить изменение: хранилище плагина заполнено или недоступно." }
+        end
+        update_plugin_status(nil)
+        return { message = "Связь удалена." }
+      end
+      if req.step == "remove-binding-select" then
+        local account = find_account(trim(req.value))
+        if not account or not account.speaker_id then return { message = "Выбранная связь больше не найдена. Обновите список привязок." } end
+        return {
+          message = "Подтвердите удаление связи: персона «" .. tostring(account.speaker_name or "Пользователь") .. "» → аккаунт Яндекса «" .. tostring(account.label or account.uid) .. "».",
+          prompt = { step = "remove-" .. tostring(account.uid), type = "select", label = "Удалить эту связь?", options = {
+            { value = "yes", label = "Да, удалить связь" },
+            { value = "no", label = "Нет, оставить" }
+          } }
+        }
+      end
+      local options = {}
+      for _, account in ipairs(account_sessions) do
+        if account.speaker_id then
+          options[#options + 1] = {
+            value = tostring(account.uid),
+            label = panel_label("Персона " .. tostring(account.speaker_name or "Пользователь") .. " → Яндекс аккаунт " .. tostring(account.label or account.uid), 120)
+          }
+        end
+      end
+      if #options == 0 then return { message = "Сейчас нет привязанных персон." } end
+      if #options > 100 then
+        return {
+          message = "Связей больше 100, поэтому для выбора введите ID аккаунта из списка «Аккаунты Яндекса».",
+          prompt = { step = "remove-binding-select", type = "text", label = "ID аккаунта Яндекса" }
+        }
+      end
+      return {
+        message = "Выберите связь для удаления.",
+        prompt = { step = "remove-binding-select", type = "select", label = "Выберите связь для удаления", options = options }
+      }
+    end
     if req.action == "disconnect" then
-      jarvis.store.set("access_token", nil)
-      reset_playback()
-      update_plugin_status("Нужен вход в Яндекс", skip_ai_in_wave)
-      return { message = "Аккаунт отключён." }
+      if #account_sessions == 0 then return { message = "Нет подключённых аккаунтов." } end
+      if req.step == "disconnect-account" then
+        local uid = trim(req.value)
+        local removed = false
+        local removed_account, removed_index
+        for i = #account_sessions, 1, -1 do
+          if tostring(account_sessions[i].uid or "") == uid then removed_index = i; removed_account = table.remove(account_sessions, i); removed = true; break end
+        end
+        if not removed then return { message = "Не удалось найти выбранный аккаунт." } end
+        if not save_account_sessions() then table.insert(account_sessions, removed_index, removed_account); return { message = "Не удалось сохранить список аккаунтов." } end
+        if playback_account_uid == uid then jarvis.audio.stop(); reset_playback() end
+        jarvis.store.set("access_token", account_sessions[1] and account_sessions[1].token or nil)
+        request_access_token = account_sessions[1] and account_sessions[1].token or nil
+        update_plugin_status(#account_sessions > 0 and ("Подключено аккаунтов: " .. tostring(#account_sessions)) or "Нужен вход в Яндекс")
+        return { message = "Аккаунт отключён. Осталось: " .. tostring(#account_sessions) .. "." }
+      end
+      local rows = { "Отключить аккаунт Яндекса", "", "Введите ID аккаунта из списка «Аккаунты Яндекса»:" }
+      for _, account in ipairs(account_sessions) do rows[#rows + 1] = tostring(account.label or "Без имени") .. " — ID " .. tostring(account.uid) end
+      return { message = table.concat(rows, "\n"), prompt = { step = "disconnect-account", type = "text", label = "ID аккаунта Яндекса" } }
     end
     if req.action ~= "connect" then return { message = "Неизвестное действие." } end
 
@@ -1803,15 +2185,24 @@ return {
     if req.step == "access-token" then
       local token = extract_token(req.value)
       if token == "" then return { message = "Токен пустой." } end
-      local previous_token = setting("access_token")
-      jarvis.store.set("access_token", token)
-      local uid, err = account_uid()
+      local uid, err = account_uid(token)
       if not uid then
-        jarvis.store.set("access_token", previous_token ~= "" and previous_token or nil)
         return { message = err or "Не удалось проверить токен." }
       end
-      update_plugin_status("Аккаунт: " .. account_label(uid) .. " (ID " .. tostring(uid) .. ")", skip_ai_in_wave)
-      return { message = "Аккаунт подключён. ID пользователя: " .. uid .. "." }
+      local account = find_account(uid)
+      local old_token, old_label = account and account.token or nil, account and account.label or nil
+      if account then account.token = token else
+        account = { uid = uid, token = token }
+        account_sessions[#account_sessions + 1] = account
+      end
+      account.label = account_label(uid, token)
+      if not save_account_sessions() then
+        if old_token then account.token, account.label = old_token, old_label else table.remove(account_sessions) end
+        return { message = "Не удалось сохранить аккаунт: хранилище плагина заполнено или недоступно." }
+      end
+      if setting("access_token") == "" then jarvis.store.set("access_token", token) end
+      update_plugin_status("Подключено аккаунтов: " .. tostring(#account_sessions))
+      return { message = "Аккаунт «" .. account.label .. "» подключён. ID: " .. uid .. ". Всего аккаунтов: " .. tostring(#account_sessions) .. "." }
     end
     return { message = "Шаг авторизации устарел. Нажмите «Подключить Яндекс» ещё раз." }
   end,
@@ -1830,7 +2221,9 @@ return {
       name = "ymsnr93_list_playlists",
       description = "Показывает плейлисты подключённого аккаунта Яндекс Музыки.",
       parameters = { type = "object", properties = {} },
-      handler = function()
+      handler = function(args, ctx)
+        local _, account_error = select_account(type(ctx) == "table" and ctx.speaker or (type(args) == "table" and args.speaker), false)
+        if account_error then return account_error end
         return playlist_text()
       end
     },
@@ -1838,24 +2231,11 @@ return {
       name = "ymsnr93_play_my_wave",
       description = "Запускает бесконечный поток «Моя волна» в Яндекс Музыке (не поиск трека по названию).",
       parameters = { type = "object", properties = {} },
-      handler = function()
+      handler = function(args, ctx)
+        local _, account_error = select_account(type(ctx) == "table" and ctx.speaker or (type(args) == "table" and args.speaker), false)
+        if account_error then return account_error end
         local msg, err = start_my_wave()
         return msg or err
-      end
-    },
-    {
-      name = "ymsnr93_set_skip_ai_in_wave",
-      description = "Включает или выключает режим «Меньше ИИ» (синхронизация с аккаунтом + фильтр в «Моей волне»).",
-      parameters = {
-        type = "object",
-        properties = {
-          enabled = { type = "boolean", description = "true — включить «Меньше ИИ», false — выключить" }
-        },
-        required = { "enabled" }
-      },
-      handler = function(args)
-        local enabled = (type(args) == "table" and args.enabled == true)
-        return set_skip_ai_in_wave(enabled)
       end
     },
     {
@@ -1868,7 +2248,9 @@ return {
         },
         required = { "index" }
       },
-      handler = function(args)
+      handler = function(args, ctx)
+        local _, account_error = select_account(type(ctx) == "table" and ctx.speaker or (type(args) == "table" and args.speaker), false)
+        if account_error then return account_error end
         return playlist_tracks(type(args) == "table" and args.index or nil)
       end
     },
@@ -1883,7 +2265,9 @@ return {
         },
         required = { "playlist_index", "track_index" }
       },
-      handler = function(args)
+      handler = function(args, ctx)
+        local _, account_error = select_account(type(ctx) == "table" and ctx.speaker or (type(args) == "table" and args.speaker), false)
+        if account_error then return account_error end
         local track, err = playlist_track(type(args) == "table" and args.playlist_index or nil,
           type(args) == "table" and args.track_index or nil)
         if not track then return err end
@@ -1917,7 +2301,9 @@ return {
           track_id = { type = "string", description = "ID трека (опционально, по умолчанию текущий)" }
         }
       },
-      handler = function(args)
+      handler = function(args, ctx)
+        local _, account_error = select_account(type(ctx) == "table" and ctx.speaker or (type(args) == "table" and args.speaker), true)
+        if account_error then return account_error end
         local id = (type(args) == "table" and args.track_id) or (current_track and current_track.ID)
         local msg, err = set_track_reaction(id, "like")
         return msg or err
@@ -1932,7 +2318,9 @@ return {
           track_id = { type = "string", description = "ID трека (опционально, по умолчанию текущий)" }
         }
       },
-      handler = function(args)
+      handler = function(args, ctx)
+        local _, account_error = select_account(type(ctx) == "table" and ctx.speaker or (type(args) == "table" and args.speaker), true)
+        if account_error then return account_error end
         local id = (type(args) == "table" and args.track_id) or (current_track and current_track.ID)
         local msg, err = set_track_reaction(id, "unlike")
         return msg or err
@@ -1947,7 +2335,9 @@ return {
           track_id = { type = "string", description = "ID трека (опционально, по умолчанию текущий)" }
         }
       },
-      handler = function(args)
+      handler = function(args, ctx)
+        local _, account_error = select_account(type(ctx) == "table" and ctx.speaker or (type(args) == "table" and args.speaker), true)
+        if account_error then return account_error end
         local id = (type(args) == "table" and args.track_id) or (current_track and current_track.ID)
         local msg, err = set_track_reaction(id, "dislike")
         return msg or err
@@ -1960,6 +2350,13 @@ return {
     req = type(req) == "table" and req or {}
     local op = tostring(req.op or "state")
     local args = type(req.args) == "table" and req.args or {}
+    remember_speaker(args.speaker)
+    local playback_control = op == "like" or op == "unlike" or op == "dislike" or op == "stop" or op == "pause" or op == "resume" or op == "seek" or op == "restart" or op == "next" or op == "related" or op == "prev"
+    local needs_account = op == "like" or op == "unlike" or op == "dislike" or op == "resume" or op == "seek" or op == "restart" or op == "next" or op == "related" or op == "prev" or op == "library" or op == "playlist_items" or op == "playlist_tracks" or op == "search" or op == "play" or op == "play_liked" or op == "play_playlist" or op == "play_track" or op == "play_id"
+    if #account_sessions > 0 and needs_account then
+      local _, account_error = select_account(args.speaker, playback_control)
+      if account_error then return { error = account_error, state = music_state() } end
+    end
     local state = music_state()
 
     if op == "play" and args.id ~= nil then
@@ -2010,6 +2407,33 @@ return {
 
     if op == "playlist_items" or op == "playlist_tracks" then
       local id_str = tostring(args.id or "")
+      local library_kind, library_uid, library_playlist_kind = library_item_parts(id_str)
+      if library_kind == "profile" then
+        local account, account_error = select_account_uid(library_uid)
+        if not account then return { error = account_error, state = state } end
+        local items, err = account_playlist_library(account)
+        if not items then return { error = err, state = state } end
+        local title = trim(account.speaker_name or account.label or "Пользователь")
+        return { value = { items = items, tracks = items, title = title }, state = state }
+      elseif library_kind == "liked" then
+        local account, account_error = select_account_uid(library_uid)
+        if not account then return { error = account_error, state = state } end
+        local items, err = liked_items()
+        if not items then return { error = err, state = state } end
+        return { value = { items = items, tracks = items, title = "Мне нравится" }, state = state }
+      elseif library_kind == "playlist" then
+        local account, account_error = select_account_uid(library_uid)
+        if not account then return { error = account_error, state = state } end
+        local items, err, title = playlist_items(library_uid, library_playlist_kind)
+        if not items then return { error = err, state = state } end
+        return { value = { items = items, tracks = items, title = title }, state = state }
+      elseif library_kind == "wave" then
+        local account, account_error = select_account_uid(library_uid)
+        if not account then return { error = account_error, state = state } end
+        local items, err = fetch_wave_batch(nil, { allow_seen_fallback = true })
+        if not items then return { error = err, state = state } end
+        return { value = { items = items, tracks = items, title = "Моя волна" }, state = state }
+      end
       if id_str == "liked" then
         local items, err = liked_items()
         if not items then return { error = err, state = state } end
@@ -2078,6 +2502,29 @@ return {
 
     if op == "play_playlist" then
       local id_str = tostring(args.id or "")
+      local library_kind, library_uid, library_playlist_kind = library_item_parts(id_str)
+      if library_kind then
+        local account, account_error = select_account_uid(library_uid)
+        if not account then return { error = account_error, state = state } end
+        if library_kind == "profile" or library_kind == "wave" then
+          local msg, err = start_my_wave()
+          if err then return { error = err, state = state } end
+          return { value = msg, state = music_state() }
+        end
+        local items, err
+        if library_kind == "liked" then
+          items, err = liked_items()
+        elseif library_kind == "playlist" then
+          items, err = playlist_items(library_uid, library_playlist_kind)
+        end
+        if not items then return { error = err or "Не удалось загрузить плейлист.", state = state } end
+        local index = math.floor(tonumber(args.index) or 0) + 1
+        if not items[index] then return { error = "В плейлисте нет выбранного трека.", state = state } end
+        wave_mode = false
+        local _, play_err = play_queue_index(items, index, args.shuffle, nil)
+        if play_err then return { error = play_err, state = state } end
+        return { value = current_track, state = music_state() }
+      end
       if id_str == WAVE_STATION or id_str == "my_wave" then
         local msg, err = start_my_wave()
         if err then return { error = err, state = state } end
@@ -2203,6 +2650,28 @@ return {
     if op == "play_track" or op == "play_id" then
       local track_id = tostring(args.track_id or args.id or "")
       if track_id == "" then return { error = "Укажите ID трека.", state = state } end
+      local library_kind, library_uid, library_playlist_kind = library_item_parts(track_id)
+      if library_kind then
+        local account, account_error = select_account_uid(library_uid)
+        if not account then return { error = account_error, state = state } end
+        if library_kind == "profile" or library_kind == "wave" then
+          local msg, err = start_my_wave()
+          if err then return { error = err, state = state } end
+          return { value = msg, state = music_state() }
+        end
+        local items, err
+        if library_kind == "liked" then
+          items, err = liked_items()
+        elseif library_kind == "playlist" then
+          items, err = playlist_items(library_uid, library_playlist_kind)
+        end
+        if not items then return { error = err or "Не удалось загрузить плейлист.", state = state } end
+        if not items[1] then return { error = "Плейлист пуст.", state = state } end
+        wave_mode = false
+        local message, play_error = play_queue_index(items, 1, nil, nil)
+        if play_error then return { error = play_error, state = state } end
+        return { value = message, state = music_state() }
+      end
       local result, err = playlist_track_by_id(track_id)
       if err then return { error = err, state = state } end
       local item = build_track_item(result) or { ID = track_id }

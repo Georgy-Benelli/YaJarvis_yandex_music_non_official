@@ -1,7 +1,7 @@
 {
   "id": "yandex-music-snr93",
   "name": "Яндекс Музыка SNR93",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "description": "Яндекс музыка без подписки. У вас должен быть только 1 плагин на Я.музыку!",
   "author": "SNR93",
   "kind": "lua",
@@ -31,27 +31,39 @@
     "raw.githubusercontent.com",
     "*.githubusercontent.com"
   ],
-  "min_core": "0.11.5",
+  "min_core": "0.11.7",
+  "settings": [
+    {
+      "key": "skip_ai_in_wave",
+      "label": "Пропускать ИИ-треки в «Моей волне»",
+      "type": "bool",
+      "default": false
+    }
+  ],
   "actions": [
     {
       "id": "connect",
-      "label": "Подключить Яндекс"
+      "label": "Подключить аккаунт Яндекса"
     },
     {
-      "id": "toggle-skip-ai",
-      "label": "Пропуск ИИ в волне"
+      "id": "manage-accounts",
+      "label": "Аккаунты Яндекса"
     },
     {
-      "id": "toggle-ai-debug",
-      "label": "Вкл/выкл отладку ИИ"
+      "id": "manage-voices",
+      "label": "Распознанные голоса"
     },
     {
-      "id": "show-ai-debug",
-      "label": "Журнал ИИ-фильтра"
+      "id": "bind-account",
+      "label": "Привязать голос к аккаунту"
+    },
+    {
+      "id": "remove-binding",
+      "label": "Удалить привязку голоса"
     },
     {
       "id": "disconnect",
-      "label": "Выйти из аккаунта"
+      "label": "Отключить аккаунт"
     }
   ]
 }
