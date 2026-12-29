@@ -2216,8 +2216,8 @@ local function music_state()
   local filter_ai_for_wave = wave_mode and ai_filter_enabled_for(wave_speaker_id) or false
 
   return {
-    source = "yandex-music-snr93-dev",
-    source_name = "Яндекс Музыка SNR93 (dev)",
+    source = "yandex-music-snr93",
+    source_name = "Яндекс Музыка SNR93",
     active = has_active_track,
     playing = is_playing,
     paused = is_paused,
