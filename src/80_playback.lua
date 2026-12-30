@@ -494,6 +494,7 @@ local function ensure_watch_timer()
 end
 
 -- Собирает снимок состояния плеера для ядра и панели YaJarvis
+local ynison
 local function music_state()
   local ok_audio, audio = pcall(jarvis.audio.state)
   audio = (ok_audio and type(audio) == "table") and audio or {}
@@ -513,6 +514,7 @@ local function music_state()
   return {
     source = "yandex-music-snr93",
     source_name = "Яндекс Музыка SNR93",
+    ynison = ynison.stats(),
     active = has_active_track,
     playing = is_playing,
     paused = is_paused,

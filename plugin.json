@@ -35,6 +35,26 @@
     "live_page":  true,
     "settings":  [
                      {
+                         "key":  "ynison_enabled",
+                         "label":  "Управление из приложения Яндекс Музыки через Ynison",
+                         "type":  "bool",
+                         "default":  false
+                     },
+                     {
+                         "key":  "ynison_name",
+                         "label":  "Имя устройства в Яндекс Музыке",
+                         "type":  "text",
+                         "default":  "YaJarvis",
+                         "visible_if":  "ynison_enabled"
+                     },
+                     {
+                         "key":  "ynison_status",
+                         "label":  "Состояние Ynison",
+                         "type":  "textarea",
+                         "default":  "Ожидание",
+                         "visible_if":  "ynison_enabled"
+                     },
+                     {
                          "key":  "support_info",
                          "label":  "Поддержка разработчика",
                          "type":  "textarea",

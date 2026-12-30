@@ -50,6 +50,7 @@ return {
 
     return {
       fields = {
+        ynison_status = { value = ynison.label() },
         account_bindings = {
           value = binding_summary,
           hint = "Профили и аккаунты обновляются автоматически."
@@ -72,6 +73,7 @@ return {
     load_wave_filters()
     math.randomseed((jarvis.now and jarvis.now()) or 1)
     ensure_watch_timer()
+    ynison.configure()
     if jarvis.timers and jarvis.timers.after then
       pcall(jarvis.timers.after, 1000, function()
         pcall(load_fck_censor_data, false)
@@ -90,7 +92,7 @@ return {
     end
   end,
 
-  configure = function() end,
+  configure = ynison.configure,
 
   -- Быстрые голосовые и текстовые команды
   command = function(text, ctx)
