@@ -451,6 +451,23 @@
     if op == "play_track" or op == "play_id" then
       local track_id = tostring(args.track_id or args.id or "")
       if track_id == "" then return { error = "Укажите ID трека.", state = state } end
+      if wave_mode then
+        local requested_id = track_id:match("^([^:]+)") or track_id
+        for index, queued in ipairs(playback_queue) do
+          local queued_id = tostring(queued and queued.ID or ""):match("^([^:]+)") or ""
+          local rotor_id = tostring(queued and queued.RotorID or "")
+          if queued_id == requested_id or rotor_id == track_id then
+            if current_track and tostring(current_track.ID or "") == queued_id then
+              local message, play_error = restart_current_track()
+              if play_error then return { error = play_error, state = state } end
+              return { value = message, state = music_state() }
+            end
+            local message, play_error = play_wave_non_ai(playback_queue, index, nil)
+            if play_error then return { error = play_error, state = state } end
+            return { value = message, state = music_state() }
+          end
+        end
+      end
       local library_kind, library_uid, library_playlist_kind = library_item_parts(track_id)
       if library_kind then
         local account, account_error = select_account_uid(library_uid)

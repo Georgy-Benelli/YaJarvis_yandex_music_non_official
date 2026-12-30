@@ -1,7 +1,7 @@
 {
     "id":  "yandex-music-snr93",
     "name":  "Яндекс Музыка SNR93",
-    "version":  "1.4.8",
+    "version":  "1.4.11",
     "description":  "Яндекс Музыка без подписки БЕСПЛАТНО. Поиск и воспроизведение музыки",
     "author":  "SNR93",
     "kind":  "lua",

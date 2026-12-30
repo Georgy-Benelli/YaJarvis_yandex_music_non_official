@@ -1,18 +1,22 @@
-local function send_wave_feedback(feedback_type, track_id, total_played_sec)
+local function send_wave_feedback(feedback_type, track_id, total_played_sec, batch_id)
   if not wave_mode then return end
   local path = "/rotor/station/" .. WAVE_STATION .. "/feedback"
-  local query = "?type=" .. jarvis.urlencode(tostring(feedback_type))
-  if wave_batch_id and wave_batch_id ~= "" then
-    query = query .. "&batchId=" .. jarvis.urlencode(tostring(wave_batch_id))
+  local query = ""
+  local feedback_batch_id = batch_id or wave_batch_id
+  if feedback_batch_id and feedback_batch_id ~= "" then
+    query = "?batch-id=" .. jarvis.urlencode(tostring(feedback_batch_id))
   end
+  local event = { type = tostring(feedback_type) }
   if track_id and tostring(track_id) ~= "" then
-    path = path .. "/" .. jarvis.urlencode(tostring(track_id))
+    event.trackId = tostring(track_id)
   end
-  local body = nil
-  if total_played_sec ~= nil then
-    body = "totalPlayedSeconds=" .. tostring(math.max(0, math.floor(tonumber(total_played_sec) or 0)))
+  if feedback_type == "radioStarted" then
+    event.from = "mobile-radio-" .. WAVE_STATION:gsub(":", "-")
+  elseif total_played_sec ~= nil and tonumber(total_played_sec) and tonumber(total_played_sec) > 0 then
+    event.totalPlayedSeconds = math.max(0, tonumber(total_played_sec))
   end
-  pcall(request_json, path .. query, API_BASE, "POST", body, "application/x-www-form-urlencoded")
+  local _, err = request_json(path .. query, API_BASE, "POST", jarvis.json.encode(event), "application/json")
+  if err then dev_log("Wave feedback " .. tostring(feedback_type) .. " failed: " .. tostring(err)) end
 end
 
 -- Отсеивает уже виденные треки (с безопасным fallback, если батч целиком из повторов)
@@ -39,9 +43,11 @@ end
 -- Запрашивает следующую порцию треков для «Моей волны» с фильтрацией повторов
 local function fetch_wave_batch(last_track_id, opts)
   opts = type(opts) == "table" and opts or {}
-  local path = "/rotor/station/" .. WAVE_STATION .. "/tracks?settings2=true"
+  local path = "/rotor/station/" .. WAVE_STATION .. "/tracks"
   if last_track_id and tostring(last_track_id) ~= "" then
-    path = path .. "&queue=" .. jarvis.urlencode(tostring(last_track_id))
+    path = path .. "?queue=" .. jarvis.urlencode(tostring(last_track_id))
+  else
+    path = path .. "?settings2=true"
   end
   local data, err = get_json(path, API_BASE)
   if err then return nil, err end
@@ -53,7 +59,10 @@ local function fetch_wave_batch(last_track_id, opts)
     local entry = seq[i]
     local track = type(entry) == "table" and entry.track or nil
     local item = build_track_item(track)
-    if item then items[#items + 1] = item end
+    if item then
+      item.WaveBatchId = batch_id
+      items[#items + 1] = item
+    end
   end
   if #items == 0 then
     return nil, "Яндекс не вернул треки для «Моей волны»."

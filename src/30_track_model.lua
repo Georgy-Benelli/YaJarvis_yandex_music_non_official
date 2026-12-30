@@ -136,6 +136,7 @@ local function build_track_item(track)
   return {
     kind = "track",
     ID = track_id,
+    RotorID = tostring(track.id),
     Title = tostring(track.title),
     Author = table.concat(artists, ", "),
     Album = type(album) == "table" and tostring(album.title or "") or "",
