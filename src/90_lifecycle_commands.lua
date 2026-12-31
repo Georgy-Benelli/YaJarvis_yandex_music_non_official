@@ -1,6 +1,6 @@
 return {
   -- Обновляемые сведения о связках профилей и аккаунтов на странице настроек.
-  page_render = function()
+  page_render = function(req)
     load_speaker_profiles()
     local bindings = {}
     for _, account in ipairs(account_sessions) do
@@ -50,6 +50,7 @@ return {
 
     return {
       fields = {
+        wave_mode = { hint = rotor.hint(req and req.values and req.values.wave_mode) },
         ynison_status = { value = ynison.label() },
         account_bindings = {
           value = binding_summary,
@@ -100,6 +101,11 @@ return {
     local remembered, remember_error = remember_speaker(speaker)
     if not remembered then return remember_error end
     local q = strip_wake_prefix(norm_cmd(text))
+    local action,query=controls.parse(q)
+    if action then
+      local msg,err=controls.run(action,query,speaker)
+      return msg or err
+    end
     local raw_text = type(text) == "string" and text or ""
     local has_track_separator = raw_text:find("—", 1, true) ~= nil or raw_text:find(" - ", 1, true) ~= nil
     local switch_target = q:match("^переключи аккаунт яндекс музыки на%s+(.+)$")
@@ -221,17 +227,16 @@ return {
       local track, err = playlist_track(playlist_index, track_index)
       if not track then return err end
       wave_mode = false
-      local message, play_error = play_track(track, 0, nil)
+      local message, play_error = play_queue_index({build_track_item(track)}, 1, false, nil)
       return message or play_error
     end
 
     if q == "включи в разнобой" or q == "перемешай музыку" or q == "включи шафл" then
-      shuffle_enabled = true
-      played_set = {}
+      order.set(true)
       return "Перемешивание включено."
     end
     if q == "выключи разнобой" or q == "выключи перемешивание" or q == "выключи шафл" then
-      shuffle_enabled = false
+      order.set(false)
       return "Перемешивание выключено."
     end
     if q == "лайк" or q == "нравится" or q == "поставь лайк" then
@@ -262,6 +267,7 @@ return {
       return msg or err
     end
     if q == "останови музыку" or q == "останови яндекс музыку" then
+      history.before()
       jarvis.audio.stop()
       reset_playback()
       return "Воспроизведение остановлено."

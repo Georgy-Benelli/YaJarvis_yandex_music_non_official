@@ -86,16 +86,54 @@ ynison = (function()
       albums = {},
     }
     if prev then data.albums[data.prev] = str(prev.AlbumId) end
-    for i = playback_index + 1, math.min(playback_index + 10, #playback_queue) do
+    for i = playback_index + 1, math.min(playback_index + (wave_mode and 128 or 10), #playback_queue) do
       local item = playback_queue[i]
       local id = str(item.ID)
-      if digits(id) and id ~= data.track and (not wave_mode or not wave_seen_ids[id]) then
+      if digits(id) and id ~= data.track and (not wave_mode or item.ManualNext or not wave_seen_ids[id]) then
         data.items[#data.items + 1] = id
         data.albums[id] = str(item.AlbumId)
       end
     end
+    data.repeatMode = order.mode
+    -- Вписываемся в лимит WebSocket ядра 256 КиБ. В памяти плеера сохраняем хвост.
+    if not wave_mode and playback_queue[playback_index] and str(playback_queue[playback_index].ID) == data.track then
+      local first = math.min(math.max(1, playback_index - 128), math.max(1, #playback_queue - 1535))
+      local last = math.min(#playback_queue, first + 1535)
+      local seq = order.seq()
+      data.list, data.index, data.start = {}, playback_index - first, first
+      for i = first, last do
+        local entry = playback_queue[i]
+        local id = str(entry.ID)
+        if not digits(id) then
+          data.list = nil
+          break
+        end
+        data.list[#data.list + 1] = id
+        data.albums[id] = str(entry.AlbumId)
+      end
+      if data.list then
+        if seq then
+          data.shuffle = {}
+          for _, i in ipairs(seq) do
+            if i >= first and i <= last then data.shuffle[#data.shuffle + 1] = i - first end
+          end
+        end
+        data.key = table.concat(
+          {
+            data.kind or "",
+            data.entity or "",
+            data.index,
+            order.mode,
+            table.concat(data.list, ","),
+            table.concat(data.shuffle or {}, ","),
+          },
+          "/"
+        )
+        return data
+      end
+    end
     data.key = table.concat(
-      { data.kind or "", data.entity or "", data.prev, data.track, table.concat(data.items, ",") },
+      { data.kind or "", data.entity or "", order.mode, data.prev, data.track, table.concat(data.items, ",") },
       "/"
     )
     return data
@@ -104,7 +142,7 @@ ynison = (function()
   -- Передаём только идентификаторы очереди и позицию, без ссылок на потоки.
   local function state(player)
     local from = ({ PLAYLIST = "user-playlist", ALBUM = "user-album", VARIOUS = "user-track" })[player.kind]
-      or "user-onyourwave"
+      or (player.list and "user-track" or "user-onyourwave")
     local list = empty_array()
 
     local function add(id, album)
@@ -113,13 +151,16 @@ ynison = (function()
       list[#list + 1] = t
     end
     local idx = -1
-    if player.track ~= "" then
+    if player.list then
+      for _, id in ipairs(player.list) do
+        add(id, player.albums[id])
+      end
+      idx = player.index
+    elseif player.track ~= "" then
       for _, id in ipairs(player.past or {}) do
         add(id)
       end
-      if digits(player.prev) and player.prev ~= player.track then
-        add(player.prev, player.albums[player.prev])
-      end
+      if digits(player.prev) and player.prev ~= player.track then add(player.prev, player.albums[player.prev]) end
       idx = #list
       add(player.track, player.album)
       for _, id in ipairs(player.items) do
@@ -139,7 +180,8 @@ ynison = (function()
         entityContext = "BASED_ON_ENTITY_BY_DEFAULT",
         currentPlayableIndex = idx,
         playableList = list,
-        options = { repeatMode = "NONE" },
+        options = { repeatMode = player.repeatMode or "NONE" },
+        shuffleOptional = player.shuffle and { playableIndices = player.shuffle } or nil,
         version = v,
       },
       status = {
@@ -162,9 +204,143 @@ ynison = (function()
     assert(jarvis.ws.send(session.socket, json.encode(msg)))
   end
 
-  local function publish(player, claim)
+  -- Громкость имеет собственную версию. Не меняем ни очередь, ни активный плеер.
+  local function volumeEnabled()
+    return jarvis.settings.ynison_volume ~= false
+      and type(jarvis.audio.speaker_volume) == "function"
+      and type(jarvis.audio.sync_volume) == "function"
+  end
+
+  local function readVolume()
+    if not volumeEnabled() then return end
+    local ok, pct, steps = pcall(jarvis.audio.speaker_volume)
+    if ok and type(pct) == "number" and pct >= 0 and pct <= 100 and (steps == 10 or steps == 20) then
+      return pct, steps
+    end
+  end
+
+  local function volumeInfo(v)
+    v.localAt = now()
+    return {
+      volume = v.pct / 100,
+      version = {
+        deviceId = session.id,
+        version = tostring(jarvis.random(1, 999999999999999999)),
+        timestampMs = tostring(v.localAt),
+      },
+    }
+  end
+
+  local function registerVolume()
+    local pct, steps = readVolume()
+    local v = {
+      enabled = volumeEnabled(),
+      pct = pct,
+      steps = steps or 0,
+      recent = {},
+      versions = {},
+      started = now(),
+      check = now() + 1000,
+      sent = 0,
+      received = 0,
+    }
+    session.volume = v
+    if pct then
+      if jarvis.log then jarvis.log("[SNR93 volume] ready steps=" .. steps .. " level=" .. pct) end
+      return steps, volumeInfo(v)
+    end
+    -- На старом ядре или при неизвестном уровне пульт не предлагаем.
+    return 0, { volume = 0 }
+  end
+
+  local function reportVolume(v, pct)
+    v.pct, v.ack = pct, false
+    send("updateVolumeInfo", { deviceId = session.id, volumeInfo = volumeInfo(v) }, true, false)
+    v.sent = v.sent + 1
+    if v.sent <= 3 and jarvis.log then jarvis.log("[SNR93 volume] sent level=" .. pct) end
+  end
+
+  local function receiveVolume(m, first, who)
+    local v = session.volume
+    if not v or not v.pct or not volumeEnabled() then return end
+    local device
+    for _, d in ipairs(obj(m.devices)) do
+      if obj(obj(d).info).deviceId == session.id then
+        device = d
+        break
+      end
+    end
+    if not device or device.isOffline then return end
+    local info = obj(device.volumeInfo)
+    local ver = obj(info.version)
+    local origin, rev, ts = str(ver.deviceId), str(ver.version), num(ver.timestampMs)
+    local value = info.volume
+    if value == nil then value = device.volume end
+    -- В protobuf нулевой уровень может быть опущен.
+    if value == nil and rev ~= "" and origin ~= "" then value = 0 end
+    if type(value) ~= "number" or not (value >= 0 and value <= 1) then return end
+    local pct = math.floor(value * 100 + 0.5)
+    local prior = v.server
+    v.server = pct
+    if origin == session.id then
+      if pct == v.pct then
+        if not v.ack and v.sent <= 3 and jarvis.log then
+          jarvis.log(
+            "[SNR93 volume] confirmed level=" .. pct .. " steps=" .. num(obj(device.capabilities).volumeGranularity)
+          )
+        end
+        v.ack = true
+      end
+      return
+    end
+    local stamp = num(m.timestampMs)
+    if stamp <= 0 then stamp = now() end
+    local versioned = origin ~= "" and rev ~= "" and rev ~= "0"
+    if versioned then
+      local key = origin .. "/" .. rev
+      if v.versions[key] then return end
+      v.versions[key] = true
+      v.recent[#v.recent + 1] = key
+      if #v.recent > 64 then v.versions[table.remove(v.recent, 1)] = nil end
+      if ts > 0 and (ts < (v.lastRemote or 0) or ts < v.started - 1000 or math.abs(stamp - ts) > 15000) then return end
+      if ts > 0 then v.lastRemote = ts end
+    elseif not v.ack or prior == nil or pct == prior or now() - v.localAt < 1600 or not session.remote then
+      return
+    end
+    -- Старый снимок при подключении и события другого проигрывателя не применяем.
+    if first or who ~= session.id or pct == v.pct then return end
+    if ts > 0 and ts + 250 < v.localAt then return end
+    local target = math.floor(value * v.steps + 0.5) * 100 // v.steps
+    local ok, applied = pcall(jarvis.audio.sync_volume, target, v.pct)
+    if not ok or type(applied) ~= "number" or not (applied >= 0 and applied <= 100) then
+      v.check = now() + 650
+      return
+    end
+    v.received = v.received + 1
+    if v.received <= 4 and jarvis.log then
+      jarvis.log("[SNR93 volume] remote level=" .. pct .. " applied=" .. applied)
+    end
+    v.pct, v.check = applied, now() + 1200
+    if applied ~= pct then reportVolume(v, applied) end
+  end
+
+  local function tickVolume(t)
+    local v = session.volume
+    if not v or not v.enabled or t < v.check then return end
+    v.check = t + ((session.active and session.remote) and 650 or (session.remote and 1950 or 5200))
+    local pct, steps = readVolume()
+    if not pct then return end
+    if not v.pct or steps ~= v.steps then return "register" end
+    if pct ~= v.pct then reportVolume(v, pct) end
+  end
+
+  local function publish(player, claim, passive)
     local s = state(player)
-    send("updatePlayerState", { playerState = s }, true, claim)
+    send("updatePlayerState", { playerState = s }, not passive, claim)
+    if wave_mode and session.lastCount ~= #player.items then
+      session.lastCount = #player.items
+      jarvis.log("[SNR93 wave] sent future=" .. #player.items .. " queue=" .. #playback_queue)
+    end
     session.updates = session.updates + 1
     session.ack = false
     session.ack_ms = nil
@@ -182,9 +358,7 @@ ynison = (function()
 
   local function remember(player, old)
     player.past = {}
-    if player.track == "" or old.track == "" or old.kind ~= player.kind or old.entity ~= player.entity then
-      return
-    end
+    if player.track == "" or old.track == "" or old.kind ~= player.kind or old.entity ~= player.entity then return end
     if player.track == old.track and player.prev == old.prev then
       player.past = old.past or {}
     elseif player.prev == old.track and contains(old.items, player.track) then
@@ -214,9 +388,7 @@ ynison = (function()
       end
       session.advertised = nil
     else
-      local claim = not player.paused
-        and (old.track == "" or old.paused or player.track ~= old.track)
-        and not remote
+      local claim = not player.paused and (old.track == "" or old.paused or player.track ~= old.track) and not remote
       local changed = player.key ~= old.key
       local transition = changed or player.paused ~= old.paused or player.generation ~= old.generation
       local repair = session.repair
@@ -259,56 +431,171 @@ ynison = (function()
     return id ~= "" and id ~= session.id and not id:match("^server%-")
   end
 
-  -- Для большой очереди берём окно вокруг выбранной позиции в порядке воспроизведения.
   local function incoming(q, idx)
     local items = obj(q.playableList)
-    if not track_id(items[idx]) then return end
-    local order = obj(obj(q.shuffleOptional).playableIndices)
-    local at, shuffled = idx, #order > 0
-    if shuffled then
-      if #order ~= #items then return end
+    if not track_id(items[idx]) or #items > 4096 then return end
+    local ids, seq = {}, nil
+    for i, t in ipairs(items) do
+      ids[i] = track_id(t)
+      if not ids[i] then return end
+    end
+    local indices = obj(obj(q.shuffleOptional).playableIndices)
+    if #indices > 0 then
+      if #indices ~= #items then return end
       local used = {}
-      for i, n in ipairs(order) do
+      seq = {}
+      for i, n in ipairs(indices) do
         local j = math.tointeger(str(n))
         if not j or j < 0 or j >= #items or used[j] then return end
-        used[j] = true
-        if j + 1 == idx then at = i end
+        used[j], seq[i] = true, j + 1
       end
     end
-    local first = math.min(math.max(1, at - 32), math.max(1, #items - 511))
-    local ids, selected = {}
-    for i = first, math.min(#items, first + 511) do
-      local id = track_id(items[shuffled and num(order[i]) + 1 or i])
-      if id then
-        ids[#ids + 1] = id
-        if i == at then selected = #ids end
+    return ids, idx, seq
+  end
+
+  local function repeat_mode(q)
+    local r = str(obj(q.options).repeatMode)
+    return ({ ONE = "ONE", ALL = "ALL", NONE = "NONE", ["1"] = "NONE", ["2"] = "ONE", ["3"] = "ALL" })[r]
+  end
+
+  local function install_queue(cmd)
+    local q = {}
+    local byId = {}
+    if cmd.edit then
+      for _, it in ipairs(playback_queue) do
+        byId[it.ID] = it
       end
     end
-    if selected then return ids, selected, shuffled end
+    for i, id in ipairs(cmd.ids) do
+      q[i] = byId[id] or { kind = "track", ID = id, Title = "", Duration = 0, Author = "" }
+    end
+    q[cmd.index] = current_track
+    playback_queue, playback_index, playback_history = q, cmd.index, {}
+    order.set(cmd.shuffled ~= nil, cmd.shuffled)
+    order.mode = cmd.mode or (cmd.edit and order.mode or "NONE")
+    session.phone_queue, session.kind, session.entity = q, cmd.kind, cmd.entity
+    session.expand = not cmd.edit and not cmd.sourceIndex and cmd.kind == "PLAYLIST" and not cmd.shuffled
+    session.input, session.inputIndex = cmd.signature, cmd.sourceIndex or cmd.index
+  end
+
+  -- В сессии волны playableList часто заканчивается обложкой первого
+  -- рекомендованного трека. Остальное приходит отдельно от основной очереди.
+  local function radio(q)
+    local wave = obj(obj(q.queue).waveQueue or q.waveQueue)
+    local meta = obj(obj(wave.entityOptions).waveEntityOptional)
+    local legacy = obj(obj(q.addingOptionsOptional).radioOptions)
+    local sid = str(meta.sessionId)
+    if sid == "" then sid = str(legacy.sessionId) end
+    if #sid > 512 or sid:find("[%c/]") or sid == ".." or sid == "." then sid = "" end
+    local rec = obj(wave.recommendedPlayableList)
+    local kind = str(q.entityType)
+    local seed = str(obj(meta.seeds)[1])
+    if seed == "" and (kind == "RADIO" or kind == "4") then seed = str(q.entityId) end
+    local marker = str(q.fromOptional)
+    if
+      sid == ""
+      and seed == ""
+      and #rec == 0
+      and kind ~= "RADIO"
+      and kind ~= "4"
+      and marker ~= "user-onyourwave"
+      and marker ~= "user-onyourwave-radio"
+    then
+      return
+    end
+    if #seed > 128 or not seed:match("^[%w_%-]+:[%w_:%-]+$") then seed = WAVE_STATION end
+    return { seed = seed, sid = sid ~= "" and sid or nil, rec = rec }
+  end
+
+  local function wave_request(q, idx, target, pos, meta)
+    local selected = obj(q.playableList)[idx]
+    local queue, seen = {}, {}
+    local function append(t, manual)
+      local id = track_id(t)
+      if not id or seen[id] or #queue >= 128 then return end
+      if #queue > 0 and not manual and wave_seen_ids[id] then return end
+      seen[id] = true
+      local album = str(t.albumIdOptional)
+      local batch = str(obj(t.trackInfo).batchIdOptional)
+      queue[#queue + 1] = {
+        ID = id,
+        Title = str(t.title),
+        Author = "",
+        Duration = 0,
+        kind = "track",
+        AlbumId = album,
+        RotorID = digits(album) and (id .. ":" .. album) or id,
+        WaveBatchId = batch ~= "" and batch or nil,
+        ManualNext = manual,
+      }
+    end
+    append(selected, false)
+    local preview = track_id(meta.rec[1])
+    for n = idx + 1, #q.playableList do
+      if n ~= #q.playableList or track_id(q.playableList[n]) ~= preview then
+        append(q.playableList[n], #meta.rec > 0)
+      end
+    end
+    for _, t in ipairs(meta.rec) do
+      append(t, false)
+    end
+    if not queue[1] then return end
+    return { op = "radio", target = target, pos = pos, tracks = queue, meta = meta, mode = repeat_mode(q) }
+  end
+
+  local function start_radio(c)
+    local item = playlist_track_by_id(c.target)
+    if not item or item.available == false or str(item.id):match("^([^:]+)") ~= c.target then return false end
+    local saved = { rotor, wave_mode, wave_session_seen, wave_batch_id, wave_last_track_id, wave_speaker_id }
+    local draft = {}
+    for k, v in pairs(rotor) do
+      draft[k] = v
+    end
+    rotor = draft
+    rotor.reset(session.token, c.meta.seed)
+    if rotor.mode ~= "station" then rotor.sid = c.meta.sid end
+    rotor.stats.api = rotor.sid and "session" or (rotor.mode == "session" and "awaiting" or "station")
+    rotor.awaiting = rotor.mode == "session" and not rotor.sid
+    local entry = c.tracks[1]
+    wave_mode, wave_session_seen, wave_batch_id, wave_last_track_id, wave_speaker_id =
+      true, {}, entry.WaveBatchId, nil, nil
+    local pos = c.pos < num(item.durationMs) and c.pos / 1000 or 0
+    local ok, started =
+      pcall(play_track, item, pos, { skip_history = true, rotor_id = entry.RotorID, wave_batch_id = entry.WaveBatchId })
+    if not ok or not started then
+      rotor, wave_mode, wave_session_seen, wave_batch_id, wave_last_track_id, wave_speaker_id =
+        table.unpack(saved, 1, 6)
+      return false
+    end
+    session.expand, session.phone_queue, session.input, session.inputIndex = false, nil, nil, nil
+    c.tracks[1] = current_track
+    playback_queue, playback_index, playback_history = c.tracks, 1, {}
+    order.set(false)
+    order.mode = c.mode == "ONE" and "ONE" or "NONE"
+    session.loads = session.loads + 1
+    jarvis.log("[SNR93 wave] import queued=" .. #playback_queue .. " rec=" .. #c.meta.rec .. " api=" .. rotor.stats.api)
+    return true
   end
 
   local function load_phone(cmd)
-    local q = {}
-    for i, id in ipairs(cmd.ids) do
-      q[i] = { kind = "track", ID = id, Title = "", Duration = 0, Author = "" }
-    end
     local t = playlist_track_by_id(cmd.target)
     if not t or t.available == false or str(t.id):match("^([^:]+)") ~= cmd.target then return false end
     local pos = cmd.pos
     if pos >= num(t.durationMs) then pos = 0 end
     local old = wave_mode
     wave_mode = false
-    local ok, msg = pcall(play_track, t, pos / 1000, { skip_history = true })
+    local ok, msg = pcall(
+      play_track,
+      t,
+      pos / 1000,
+      { skip_history = true, reason = session.phone_queue and cmd.entity == session.entity and "skip" or "other_track" }
+    )
     if not ok or not msg then
       wave_mode = old
       return false
     end
     wave_last_track_id, wave_batch_id, wave_speaker_id, wave_session_seen = nil, nil, nil, {}
-    q[cmd.index] = current_track
-    playback_queue, playback_index, played_set, shuffle_enabled = q, cmd.index, { [cmd.index] = true }, false
-    playback_history = {}
-    session.phone_queue, session.kind, session.entity = q, cmd.kind, cmd.entity
-    session.expand = cmd.kind == "PLAYLIST" and not cmd.shuffled
+    install_queue(cmd)
     session.loads = session.loads + 1
     return true
   end
@@ -347,6 +634,7 @@ ynison = (function()
   local function pause(pos)
     if not is_paused then
       paused_position = tonumber(jarvis.audio.state().pos) or 0
+      history.pause()
       is_paused = true
       jarvis.audio.stop()
       pcm_released = true
@@ -357,28 +645,71 @@ ynison = (function()
 
   local function apply(c, player)
     if advancing_queue or player.generation ~= (active_generation or 0) then return false end
-    if c.op == "load" then return load_phone(c) end
+    if c.op == "radio" then return start_radio(c) end
+    if c.op == "wave_edit" then
+      local known, updated = {}, { current_track }
+      for j = playback_index + 1, #playback_queue do
+        known[playback_queue[j].ID] = playback_queue[j]
+      end
+      for _, id in ipairs(c.future) do
+        updated[#updated + 1] = known[id] or { ID = id, kind = "track", Title = "", Duration = 0, Author = "", ManualNext = true }
+      end
+      -- Телефон вправе прислать только текущий и один следующий элемент.
+      -- Список рекомендаций принадлежит Rotor, порядок ручных вставок — телефону.
+      local present = { [current_track.ID] = true }
+      for _, t in ipairs(updated) do
+        present[t.ID] = true
+      end
+      for j = playback_index + 1, #playback_queue do
+        local t = playback_queue[j]
+        if not present[t.ID] and not t.ManualNext and #updated < 128 then updated[#updated + 1] = t end
+      end
+      playback_queue, playback_index = updated, 1
+      if not c.follow then return true end
+      c = c.follow
+    end
+    if c.op == "edit" then
+      install_queue(c)
+      if not c.follow then return true end
+      c = c.follow
+    end
+    if c.op == "repeat" then
+      order.mode = c.mode
+      return true
+    end
+    if c.op == "load" then
+      if not load_phone(c) then return false end
+      if c.paused then pause(c.pos / 1000) end
+      return true
+    end
     if not current_track then return false end
-    if c.op == "pause" then return pause() end
+    if c.op == "pause" then
+      if not session.active then
+        history.before()
+        history.close("other_track")
+      end
+      return pause()
+    end
     if c.op == "resume" or c.op == "seek" then
       local pos = paused_position
+      if c.op == "resume" and c.pos and c.pos > 0 and c.pos < player.dur then pos = c.pos / 1000 end
       if c.op == "seek" and player.dur > 0 then
         pos = math.max(0, math.min(c.pos, player.dur - 250)) / 1000
         if is_paused then return pause(pos) end
       end
       local tr = playlist_track_by_id(current_track.ID)
-      return tr and play_track(tr, pos, { skip_history = true }) ~= nil
+      return tr and play_track(tr, pos, { skip_history = true, resume = true }) ~= nil
     elseif c.op == "prev" then
       if not play_previous_track() then return false end
     elseif c.op == "select" then
       local idx
-      for i = playback_index + 1, math.min(#playback_queue, playback_index + 10) do
+      for i = playback_index + 1, math.min(#playback_queue, playback_index + (wave_mode and 128 or 10)) do
         if playback_queue[i].ID == c.target then
           idx = i
           break
         end
       end
-      if not idx or (wave_mode and wave_seen_ids[c.target]) then return false end
+      if not idx or (wave_mode and not playback_queue[idx].ManualNext and wave_seen_ids[c.target]) then return false end
       if wave_mode then
         send_wave_feedback(
           "skip",
@@ -404,7 +735,7 @@ ynison = (function()
         and who ~= ""
         and player.track ~= ""
         and not player.paused
-        and session.advertised == player.track
+        and (session.advertised == player.track or session.ack)
       then
         return { op = "pause" }
       end
@@ -413,11 +744,17 @@ ynison = (function()
     if not target or type(status) ~= "table" then return end
     local queueVersion, statusVersion = obj(q.version), obj(status.version)
     local remoteQueue, remoteStatus = external(queueVersion), external(statusVersion)
+    if remoteStatus and session.lastStatus == str(statusVersion.deviceId) .. "/" .. str(statusVersion.version) then
+      remoteStatus = false
+    end
+    if remoteQueue and session.lastQueue then
+      if session.lastQueue == str(queueVersion.deviceId) .. "/" .. str(queueVersion.version) then
+        remoteQueue = false
+      end
+    end
     if not remoteQueue and not remoteStatus then return end
-    local stamp = math.max(
-      remoteQueue and num(queueVersion.timestampMs) or 0,
-      remoteStatus and num(statusVersion.timestampMs) or 0
-    )
+    local stamp =
+      math.max(remoteQueue and num(queueVersion.timestampMs) or 0, remoteStatus and num(statusVersion.timestampMs) or 0)
     if wasActive and stamp > 0 and num(m.timestampMs) - stamp > 20000 then return end
     local kind, entity = str(q.entityType), str(q.entityId)
     if (kind == "PLAYLIST" or kind == "2") and playlist_id_parts(entity) then
@@ -427,15 +764,126 @@ ynison = (function()
     else
       kind, entity = "VARIOUS", ""
     end
+    if
+      remoteQueue
+      and num(queueVersion.timestampMs) > 0
+      and num(m.timestampMs) - num(queueVersion.timestampMs) > 20000
+    then
+      remoteQueue = false
+      if not remoteStatus or target ~= player.track then return end
+    end
     local pos = math.max(0, math.min(86400000, num(status.progressMs)))
     local paused = status.paused == true
+    local meta = remoteQueue and radio(q)
+    if
+      meta
+      and not paused
+      and (
+        not wave_mode
+        or (meta.sid and rotor.sid and meta.sid ~= rotor.sid)
+        or (target ~= player.track and target ~= player.prev and not contains(player.items, target))
+      )
+    then
+      return wave_request(q, idx, target, pos, meta)
+    end
+    if remoteQueue and not wave_mode then
+      local ids, i, seq = incoming(q, idx)
+      if not ids then return end
+      local mode = repeat_mode(q)
+      local signature = table.concat({ kind, entity, table.concat(ids, ","), table.concat(seq or {}, ",") }, "/")
+      local cmd = {
+        op = "load",
+        target = target,
+        ids = ids,
+        index = i,
+        shuffled = seq,
+        pos = pos,
+        kind = kind,
+        entity = entity,
+        mode = mode,
+        signature = signature,
+      }
+      if target ~= player.track or (entity ~= "" and player.entity ~= entity) then
+        if paused then return end
+        if signature == session.input and session.phone_queue == playback_queue and #ids < #playback_queue then
+          local j = playback_index + i - (session.inputIndex or i)
+          if playback_queue[j] and playback_queue[j].ID == target then
+            cmd.ids, cmd.index, cmd.sourceIndex = {}, j, i
+            for k, t in ipairs(playback_queue) do
+              cmd.ids[k] = t.ID
+            end
+          end
+        end
+        return cmd
+      end
+      -- На командах паузы телефон может вернуть исходную часть расширенного плейлиста.
+      -- Не обрезаем его и не теряем вручную добавленные элементы.
+      if signature ~= session.input or (session.inputIndex and i ~= session.inputIndex) then
+        cmd.op, cmd.edit = "edit", true
+        if
+          player.list
+          and #playback_queue > 1536
+          and #ids <= 1536
+          and not seq
+          and not player.shuffle
+          and i == player.index + 1
+          and player.list[1] == ids[1]
+        then
+          local merged = {}
+          for j = 1, player.start - 1 do
+            merged[#merged + 1] = playback_queue[j].ID
+          end
+          for _, v in ipairs(ids) do
+            merged[#merged + 1] = v
+          end
+          for j = player.start + #player.list, #playback_queue do
+            merged[#merged + 1] = playback_queue[j].ID
+          end
+          cmd.ids, cmd.index = merged, player.start + i - 1
+        end
+        if remoteStatus and paused ~= player.paused then
+          cmd.follow = { op = paused and "pause" or "resume", pos = pos }
+        elseif remoteStatus and player.dur > 0 and math.abs(pos - player.pos) > 3000 then
+          cmd.follow = { op = "seek", pos = pos }
+        end
+        return cmd
+      end
+      if mode then order.mode = mode end
+    end
+    if remoteQueue and wave_mode and target == player.track and entity == "" then
+      local ids, i, seq = incoming(q, idx)
+      if not ids then return end
+      local mode = repeat_mode(q)
+      if mode and mode ~= "ALL" then order.mode = mode end
+      local future, found = {}, false
+      for k = 1, #ids do
+        local j = seq and seq[k] or k
+        if found then future[#future + 1] = ids[j] end
+        if j == i then found = true end
+      end
+      local count = #future
+      if count < #player.items then
+        local prefix = true
+        for n = 1, count do
+          if player.items[n] ~= future[n] then prefix = false end
+        end
+        if prefix then future = player.items end
+      end
+      if #future <= 128 and table.concat(future, ",") ~= table.concat(player.items, ",") then
+        local c = { op = "wave_edit", future = future }
+        if remoteStatus and paused ~= player.paused then
+          c.follow = { op = paused and "pause" or "resume" }
+        elseif remoteStatus and math.abs(pos - player.pos) > 3000 then
+          c.follow = { op = "seek", pos = pos }
+        end
+        return c
+      end
+    end
     if
       (remoteQueue and entity ~= "" and entity ~= player.entity)
       or (target ~= player.track and target ~= player.prev and not contains(player.items, target))
     then
-      if
-        paused or (not remoteQueue and wasActive and player.track ~= "" and not contains(player.past, target))
-      then
+      if paused or (not remoteQueue and wasActive and player.track ~= "" and not contains(player.past, target)) then
         return
       end
       local ids, i, shuffled = incoming(q, idx)
@@ -453,79 +901,316 @@ ynison = (function()
       end
       return
     end
-    if
-      player.track == ""
-      or session.advertised ~= player.track
-      or not (wasActive or target == player.track)
-    then
+    if player.track == "" or session.advertised ~= player.track or not (wasActive or target == player.track) then
       return
     end
     if target ~= player.track then
       return { op = target == player.prev and "prev" or "select", target = target, paused = paused }
     end
-    if not remoteStatus then return end
+    if not remoteStatus then
+      if remoteQueue and repeat_mode(q) then return { op = "repeat", mode = order.mode } end
+      return
+    end
     if paused ~= player.paused then return { op = paused and "pause" or "resume", pos = pos } end
     if player.dur > 0 and math.abs(pos - player.pos) > 3000 then return { op = "seek", pos = pos } end
   end
 
-  local function presence(devices)
-    if type(devices) ~= "table" then return end
-    session.remote, session.ios, session.player = false, "absent", "absent"
-    for _, d in ipairs(devices) do
-      local info = obj(d.info)
-      local remote = obj(d.capabilities).canBeRemoteController == true
-      if info.deviceId == session.id then
-        session.player = d.isOffline and "offline" or "ready"
-      elseif not d.isOffline then
-        if remote then session.remote = true end
-        if info.type == "IOS" or str(info.type) == "3" then session.ios = remote and "remote" or "online" end
+  -- В снимках Ynison встречаются как имена DeviceType, так и номера.
+  -- Android TV и Wear не являются мобильными пультами.
+  local function mobile_platform(kind)
+    local k = str(kind):upper()
+    if k == "ANDROID" or k == "2" then return "android" end
+    if k == "IOS" or k == "3" then return "ios" end
+  end
+
+  local aliases = {
+    ["айфон"] = "ios",
+    ["айфоне"] = "ios",
+    ["айфона"] = "ios",
+    iphone = "ios",
+    ["андроид"] = "android",
+    ["андроиде"] = "android",
+    ["андроида"] = "android",
+    android = "android",
+    ["телефон"] = "mobile",
+    ["телефоне"] = "mobile",
+    ["телефона"] = "mobile",
+    ["смартфон"] = "mobile",
+    ["смартфона"] = "mobile",
+    ["мак"] = "mac",
+    ["мака"] = "mac",
+    ["маке"] = "mac",
+    ["компьютер"] = "desktop",
+    ["компьютера"] = "desktop",
+  }
+
+  local function matches_device(d, name, wanted)
+    local alias = aliases[wanted]
+    local platform = mobile_platform(d.type)
+    if alias == "mobile" then return platform ~= nil end
+    if alias == "android" or alias == "ios" then return alias == platform end
+    return name:find(wanted, 1, true)
+      or (alias and name:find(alias, 1, true))
+      or (alias == "desktop" and (d.type == "WEB" or d.type == "DESKTOP" or d.type == "WEB_DESKTOP"))
+  end
+
+  -- Передаём только активное воспроизведение. Пока сервер не сменил владельца,
+  -- не останавливаем текущий звук и не запускаем его на этой колонке.
+  local function transfer(query, take)
+    if
+      not enabled()
+      or session.state ~= "connected"
+      or not session.socket
+      or session.token ~= account()
+      or session.token ~= request_access_token
+    then
+      return "Нет подключения Ynison для этого аккаунта."
+    end
+    if session.handoff and session.handoff.untilAt > now() then return "Перенос уже запрошен." end
+    local wanted = norm_cmd(query)
+    local matches, names, exact = {}, {}, {}
+    for _, d in ipairs(session.devices or {}) do
+      names[#names + 1] = d.title
+      local n = norm_cmd(d.title)
+      if wanted ~= "" and matches_device(d, n, wanted) then
+        if n == wanted and not aliases[wanted] then exact[#exact + 1] = d end
+        matches[#matches + 1] = d
       end
     end
+    if wanted == "" and not take then
+      return #names == 0 and "Других доступных плееров нет."
+        or "Доступны " .. table.concat(names, ", ") .. "."
+    end
+    if #exact > 0 then matches = exact end
+    if not take or wanted ~= "" then
+      if #matches ~= 1 then
+        if #matches > 1 then return "Уточни полное название устройства." end
+        return "Не вижу такой плеер в Яндекс Музыке."
+      end
+    end
+    local destination
+    if take then
+      if session.active then return "Музыка уже на этой колонке." end
+      if
+        not session.incoming
+        or (matches[1] and matches[1].id ~= session.who)
+        or session.incoming.who ~= session.who
+        or session.incoming.paused
+      then
+        return "На выбранном устройстве нет активного трека."
+      end
+      destination = session.id
+    else
+      local player = snapshot()
+      if not session.active or player.track == "" or player.paused then
+        return "Сейчас на колонке ничего не играет."
+      end
+      if not pcall(publish, player, false) then return "Не удалось передать очередь." end
+      destination = matches[1].id
+    end
+    if not pcall(send, "updateActiveDevice", { deviceIdOptional = destination }, true, false) then
+      return "Не удалось отправить запрос переноса."
+    end
+    session.handoff = { id = destination, untilAt = now() + 8000 }
+    return take and "Запросил перенос сюда."
+      or "Запросил перенос на " .. matches[1].title .. "."
+  end
+
+  -- Одна публикация очереди для всех новых мобильных клиентов.
+  -- Проверяем активность повторно, чтобы не перебить команду с телефона.
+  local function joinTick(t, player)
+    local join = session.join
+    if not join then return end
+    if
+      t > join.expires
+      or player.paused
+      or player.track == ""
+      or session.handoff
+      or (session.who ~= "" and not session.active)
+      or player.generation ~= join.generation
+    then
+      session.join = nil
+      return
+    end
+    if t < join.due or not session.active then return end
+    if session.lastJoinWrite and t - session.lastJoinWrite < 3000 then return end
+    session.join = nil
+    if not session.last or session.last.track ~= player.track or session.advertised ~= player.track then return end
+    local platforms = {}
+    for key in pairs(join.keys) do
+      local platform = session.phones[key]
+      if platform then platforms[platform] = true end
+    end
+    if not next(platforms) then return end
+    session.lastJoinWrite = t
+    publish(player, false, true)
+    session.joinRevision = session.awaiting
+    session.joinWrites = (session.joinWrites or 0) + 1
+    for platform in pairs(platforms) do
+      local metric = platform .. "_resyncs"
+      session[metric] = (session[metric] or 0) + 1
+    end
+    jarvis.log("[SNR93 mobile] sent queue=" .. (player.list and #player.list or #player.items + 1))
+  end
+
+  local function presence(devices, player, first)
+    if type(devices) ~= "table" then return end
+    local phones, joined = {}, {}
+    session.devices = {}
+    session.remote, session.ios, session.android, session.player = false, "absent", "absent", "absent"
+    for _, d in ipairs(devices) do
+      local info, caps = obj(d.info), obj(d.capabilities)
+      local remote = caps.canBeRemoteController == true
+      local device = str(info.deviceId)
+      if device == session.id then
+        session.player = d.isOffline and "offline" or "ready"
+      elseif not d.isOffline then
+        if caps.canBePlayer == true and device ~= "" and #session.devices < 48 then
+          local label = str(info.title):gsub("[%c]", " ")
+          if label == "" or #label > 120 then label = str(info.type) end
+          if label ~= "" then
+            session.devices[#session.devices + 1] = { id = device, title = label, type = str(info.type) }
+          end
+        end
+        if remote then session.remote = true end
+        local platform = mobile_platform(info.type)
+        if platform and device ~= "" then
+          if session[platform] ~= "remote" then session[platform] = remote and "remote" or "online" end
+          local key = device .. "/" .. str(obj(d.session).id)
+          phones[key] = platform
+          if not (session.phones and session.phones[key]) then joined[key] = true end
+        end
+      end
+    end
+    if
+      not first
+      and next(joined)
+      and not player.paused
+      and player.track ~= ""
+      and (session.active or session.who == "")
+    then
+      local t = now()
+      if session.join and session.join.generation == player.generation then
+        for key in pairs(session.join.keys) do
+          if phones[key] then joined[key] = true end
+        end
+      end
+      session.join = { keys = joined, generation = player.generation, due = t + 1200, expires = t + 6500 }
+    elseif not next(phones) then
+      session.join = nil
+    end
+    session.phones = phones
   end
 
   -- Начальный снимок и повторные уведомления не должны запускать воспроизведение.
   local function receive(m)
-    if type(m.devices) ~= "table" and type(m.playerState) ~= "table" then return end
+    if type(m.devices) ~= "table" and type(m.playerState) ~= "table" and m.activeDeviceIdOptional == nil then return end
     local first = session.state == "register"
     local player = snapshot()
     player.past = session.last and session.last.past or {}
     local wasActive, who = session.active, str(m.activeDeviceIdOptional)
+    if m.activeDeviceIdOptional == nil and m.playerState == nil and wasActive then who = session.id end
     session.active = who == session.id
+    session.who = who
+    local handoff = session.handoff
+    if handoff and now() >= handoff.untilAt then
+      session.handoff = nil
+      handoff = nil
+    end
+    if handoff and who == handoff.id then
+      session.handoff = nil
+      if session.active and session.incoming and not m.playerState then m.playerState = session.incoming.playerState end
+    else
+      handoff = nil
+    end
     session.frames = session.frames + 1
-    presence(m.devices)
+    presence(m.devices, player, first)
+    receiveVolume(m, first, who)
+    if not first and m.playerState == nil and session.active == wasActive then return end
     local p = obj(m.playerState)
     local q, status = obj(p.playerQueue), p.status
     local idx = math.tointeger(str(q.currentPlayableIndex)) or (q.currentPlayableIndex == nil and 0 or -1)
     idx = idx + 1
     local target = track_id(obj(q.playableList)[idx])
+    if not session.active and who ~= "" and target and type(status) == "table" then
+      session.incoming = { who = who, playerState = p, paused = status.paused == true, at = now() }
+    elseif not session.active and session.incoming and session.incoming.who ~= who then
+      session.incoming = nil
+    end
     local rev = str(obj(q.version).version)
     local key = table.concat(
-      { who, rev, str(obj(obj(status).version).version), target or "", tostring(obj(status).paused == true) },
+      {
+        who,
+        str(obj(q.version).deviceId),
+        rev,
+        str(obj(obj(status).version).deviceId),
+        str(obj(obj(status).version).version),
+        target or "",
+        tostring(obj(status).paused == true),
+      },
       ":"
     )
     session.ack = session.active and player.track ~= "" and target == player.track
     if session.ack and session.awaiting == rev then
       session.ack_ms = now() - session.write_at
+      if session.joinRevision == rev then
+        session.joinRevision = nil
+        jarvis.log("[SNR93 mobile] server_ack ms=" .. session.ack_ms)
+      end
       session.awaiting = nil
     end
     local duplicate = key == session.seen
     session.seen = key
     if first then
       session.state, session.failures, session.last, session.write_at = "connected", 0, player, now()
+      jarvis.log("[SNR93 Ynison] connected peers=" .. #(session.devices or {}) .. " mode=" .. rotor.preference())
       if not player.paused and (session.active or who == "" or obj(status).paused == true) then
         publish(player, true)
       end
       return
     end
     local c
-    if not duplicate then c = command(m, player, wasActive, who, q, status, idx, target) end
+    if handoff and session.active and target and type(status) == "table" and not status.paused then
+      local ids, i, seq = incoming(q, idx)
+      if ids then
+        local drift = 0
+        if session.incoming and p == session.incoming.playerState then
+          drift = math.max(0, now() - session.incoming.at)
+        end
+        c = {
+          op = "load",
+          target = target,
+          ids = ids,
+          index = i,
+          shuffled = seq,
+          pos = num(status.progressMs) + drift,
+          kind = str(q.entityType),
+          entity = str(q.entityId),
+          mode = repeat_mode(q),
+        }
+      end
+    elseif not duplicate then
+      c = command(m, player, wasActive, who, q, status, idx, target)
+    end
+    if session.active then session.incoming = nil end
+    if c and c.op == "load" and not c.paused and radio(q) then c = wave_request(q, idx, target, c.pos, radio(q)) end
+    if c and (c.op == "load" or c.op == "radio") and session.diag ~= rev then
+      session.diag = rev
+      local t = str(q.entityType)
+      if not t:match("^[A-Z_0-9]+$") or #t > 24 then t = "other" end
+      jarvis.log("[SNR93 queue] type=" .. t .. " count=" .. #obj(q.playableList) .. " action=" .. c.op)
+    end
     if c then
+      session.join = nil
       session.busy_until, session.repair, session.op = now() + 5000, nil, c.op
       local prev = request_access_token
       request_access_token = session.token
       local ok, done = pcall(apply, c, player)
       request_access_token = prev
       if ok and done then
+        local sv = obj(obj(status).version)
+        if external(sv) then session.lastStatus = str(sv.deviceId) .. "/" .. str(sv.version) end
+        if external(obj(q.version)) then session.lastQueue = str(q.version.deviceId) .. "/" .. rev end
         session.applied = session.applied + 1
         local updated = snapshot()
         if updated.generation ~= player.generation then updated.pos = math.floor(paused_position * 1000) end
@@ -544,10 +1229,14 @@ ynison = (function()
 
   local function disconnect(reason, retry)
     local sid = session.socket
+    session.volume = nil
+    session.join, session.phones, session.joinRevision, session.lastJoinWrite = nil, nil, nil, nil
+    session.handoff, session.devices, session.incoming, session.who = nil, nil, nil, nil
+    session.lastQueue, session.lastStatus, session.input, session.inputIndex = nil, nil, nil, nil
     session.socket, session.last, session.seen, session.awaiting, session.advertised, session.repair =
       nil, nil, nil, nil, nil, nil
     session.active, session.remote, session.ack, session.repairs = false, false, false, 0
-    session.ios, session.player, session.ack_ms, session.busy_until = nil, nil, nil, nil
+    session.ios, session.android, session.player, session.ack_ms, session.busy_until = nil, nil, nil, nil, nil
     session.state, session.retry = reason, 0
     if sid then pcall(jarvis.ws.close, sid) end
     if retry then
@@ -614,6 +1303,7 @@ ynison = (function()
   local function handle(e)
     session.rx = now()
     if e.type == "open" and session.state == "register" then
+      local steps, volume = registerVolume()
       send("updateFullState", {
         isCurrentlyActive = false,
         playerState = state({ track = "", pos = 0, dur = 0, paused = true }),
@@ -625,9 +1315,9 @@ ynison = (function()
             appName = "YaJarvis",
             appVersion = APP_VERSION,
           },
-          capabilities = { canBePlayer = true, canBeRemoteController = false, volumeGranularity = 0 },
-          volume = 1.0,
-          volumeInfo = { volume = 1.0 },
+          capabilities = { canBePlayer = true, canBeRemoteController = true, volumeGranularity = steps },
+          volume = volume.volume,
+          volumeInfo = volume,
         },
       }, false, false)
     elseif e.type == "error" or e.type == "close" then
@@ -686,8 +1376,9 @@ ynison = (function()
         assert(jarvis.ws.send(session.socket, "", "ping"))
         session.next_ping = t + session.ping
       end
+      if tickVolume(t) == "register" then return disconnect("volume_ready", false) end
       if session.phone_queue and session.phone_queue ~= playback_queue then
-        session.phone_queue = nil
+        session.phone_queue, session.input, session.inputIndex = nil, nil, nil
         session.expand = false
       end
       if session.expand then
@@ -696,7 +1387,11 @@ ynison = (function()
         pcall(expand)
         request_access_token = prev
       end
-      if current_track or session.last.track ~= "" then sync(snapshot(), false) end
+      if current_track or session.last.track ~= "" then
+        local current = snapshot()
+        sync(current, false)
+        joinTick(t, current)
+      end
     end
   end
 
@@ -713,6 +1408,7 @@ ynison = (function()
       metrics = {
         player = session.player,
         ios = session.ios,
+        android = session.android,
         remote = session.remote,
         active = session.active,
         ack = session.ack,
@@ -721,6 +1417,14 @@ ynison = (function()
         frames = session.frames,
         updates = session.updates,
         loads = session.loads,
+        volume_percent = session.volume and session.volume.pct,
+        volume_sent = session.volume and session.volume.sent,
+        volume_received = session.volume and session.volume.received,
+        volume_ack = session.volume and session.volume.ack,
+        ios_resyncs = session.ios_resyncs or 0,
+        android_resyncs = session.android_resyncs or 0,
+        mobile_resyncs = session.joinWrites or 0,
+        available_players = #(session.devices or {}),
         phone_size = session.phone_queue and #session.phone_queue or 0,
       },
     }
@@ -736,11 +1440,22 @@ ynison = (function()
       disabled = "Выключено",
       idle = "Ожидание",
     })[session.state] or ("Повтор подключения (" .. session.state .. ")")
-    return status .. " · " .. title()
+    local v = session.volume
+    local suffix = ""
+    if v and v.pct then
+      suffix = " · Громкость " .. v.pct .. "%"
+    elseif jarvis.settings.ynison_volume ~= false and not volumeEnabled() then
+      suffix = " · Ядро без управления громкостью"
+    end
+    if history.stats.http then
+      suffix = suffix .. " · История " .. history.stats.sent .. " (HTTP " .. history.stats.http .. ")"
+    end
+    return status .. " · " .. title() .. suffix
   end
   local timer
 
   local function configure()
+    history.configure()
     if not enabled() or not jarvis.ws then
       if timer then
         jarvis.timers.cancel(timer)
@@ -751,9 +1466,24 @@ ynison = (function()
       return
     end
     if not timer then timer = jarvis.timers.every(650, run) end
-    if session.socket and (session.title ~= title() or session.token ~= account()) then
+    if
+      session.socket
+      and (
+        session.title ~= title()
+        or session.token ~= account()
+        or (session.volume and session.volume.enabled ~= volumeEnabled())
+      )
+    then
       disconnect("changed", false)
     end
   end
-  return { configure = configure, stats = stats, label = label }
+  return {
+    configure = configure,
+    stats = stats,
+    label = label,
+    transfer = transfer,
+    edited = function()
+      session.expand, session.input, session.inputIndex = false, nil, nil
+    end,
+  }
 end)()
